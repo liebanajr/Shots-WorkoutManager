@@ -68,7 +68,16 @@ public class ShotsMotionManager: NSObject {
         
     public var isCrownInverted = false
     public var isWatchHandInverted = false
-    private var inverter = 1.0
+    /// Signs that express a sample as a left wrist with the crown towards the hand would have
+    /// recorded it. Turning the watch round on the same wrist is half a turn about z, so x and y
+    /// change sign on everything. The other wrist is a mirror image, which is not a rotation:
+    /// acceleration and gravity change sign on one axis, rotation rate on the other two.
+    /// (Until December 2026 both cases were treated as a half turn, which left right-wrist data
+    /// mirrored. See shots-ml/docs/coordinate-frames.md.)
+    private var vectorSigns = simd_double3(1, 1, 1)
+    private var rotationSigns = simd_double3(1, 1, 1)
+    /// `CMDeviceMotion.timestamp` of the first sample since the buffer was last emptied.
+    private var firstSensorTimestamp: TimeInterval?
     
     var sampleInterval = 1.0/30.0
     
@@ -85,6 +94,7 @@ public class ShotsMotionManager: NSObject {
     public func emptyMotionDataPoints() {
         Log.info("Removing all motion data and resetting timeStamp")
         timeStamp = 0.0
+        firstSensorTimestamp = nil
         motionDataPoints.removeAll(keepingCapacity: false)
     }
     
@@ -121,15 +131,15 @@ public class ShotsMotionManager: NSObject {
     private func storeDeviceMotion(_ deviceMotion: CMDeviceMotion, _ timeStamp: Double) -> MotionDataPoint{
         
         var motionDataPoint = MotionDataPoint()
-        motionDataPoint.accX = deviceMotion.userAcceleration.x * inverter
-        motionDataPoint.accY = deviceMotion.userAcceleration.y * inverter
-        motionDataPoint.accZ = deviceMotion.userAcceleration.z
-        motionDataPoint.gyrX = deviceMotion.rotationRate.x * inverter
-        motionDataPoint.gyrY = deviceMotion.rotationRate.y * inverter
-        motionDataPoint.gyrZ = deviceMotion.rotationRate.z
-        motionDataPoint.gravX = deviceMotion.gravity.x * inverter
-        motionDataPoint.gravY = deviceMotion.gravity.y * inverter
-        motionDataPoint.gravZ = deviceMotion.gravity.z
+        motionDataPoint.accX = deviceMotion.userAcceleration.x * vectorSigns.x
+        motionDataPoint.accY = deviceMotion.userAcceleration.y * vectorSigns.y
+        motionDataPoint.accZ = deviceMotion.userAcceleration.z * vectorSigns.z
+        motionDataPoint.gyrX = deviceMotion.rotationRate.x * rotationSigns.x
+        motionDataPoint.gyrY = deviceMotion.rotationRate.y * rotationSigns.y
+        motionDataPoint.gyrZ = deviceMotion.rotationRate.z * rotationSigns.z
+        motionDataPoint.gravX = deviceMotion.gravity.x * vectorSigns.x
+        motionDataPoint.gravY = deviceMotion.gravity.y * vectorSigns.y
+        motionDataPoint.gravZ = deviceMotion.gravity.z * vectorSigns.z
         
         
         let accVector = [motionDataPoint.accX,motionDataPoint.accY,motionDataPoint.accZ]
@@ -158,11 +168,14 @@ public class ShotsMotionManager: NSObject {
         if error != nil {
             Log.error("Encountered error while starting device motion updates: \(error!)")
         }
-        if dataPoint != nil {
-            let dataPoint = self.storeDeviceMotion(dataPoint!, timeStamp)
+        if let deviceMotion = dataPoint {
+            // The sensor's own clock. Counting samples times the interval was wrong by about 10%:
+            // asked for 1/30 s, the watch delivers a sample every ~30.2 ms.
+            if firstSensorTimestamp == nil { firstSensorTimestamp = deviceMotion.timestamp }
+            timeStamp = deviceMotion.timestamp - (firstSensorTimestamp ?? deviceMotion.timestamp)
+            let dataPoint = self.storeDeviceMotion(deviceMotion, timeStamp)
 //            Add sample and perform activity prediction
             delegate?.motionManager(didAppend: dataPoint)
-            timeStamp += sampleInterval
         }
     }
     
@@ -174,23 +187,29 @@ public class ShotsMotionManager: NSObject {
         motion = CMMotionManager()
         motion!.deviceMotionUpdateInterval = sampleInterval
         
-        if WKInterfaceDevice.current().crownOrientation == .left {
-            Log.info("Inverting XY for crown left")
-            self.isCrownInverted = true
+        isCrownInverted = WKInterfaceDevice.current().crownOrientation == .left
+        isWatchHandInverted = WKInterfaceDevice.current().wristLocation == .right
+        switch (isWatchHandInverted, isCrownInverted) {
+        case (false, false):    // left wrist, crown towards the hand: the reference
+            vectorSigns = simd_double3(1, 1, 1)
+            rotationSigns = simd_double3(1, 1, 1)
+        case (false, true):     // left wrist, crown towards the elbow: half a turn about z
+            vectorSigns = simd_double3(-1, -1, 1)
+            rotationSigns = simd_double3(-1, -1, 1)
+        case (true, true):      // right wrist, crown towards the hand: mirror of y
+            vectorSigns = simd_double3(1, -1, 1)
+            rotationSigns = simd_double3(-1, 1, -1)
+        case (true, false):     // right wrist, crown towards the elbow: mirror of x
+            vectorSigns = simd_double3(-1, 1, 1)
+            rotationSigns = simd_double3(1, -1, -1)
         }
-        if WKInterfaceDevice.current().wristLocation == .right {
-            Log.info("Inverting XY for Watch on right hand")
-            self.isWatchHandInverted = true
-        }
-        
-        if (isCrownInverted && !isWatchHandInverted) || (!isCrownInverted && isWatchHandInverted) {
-            inverter = -1.0
-        }
+        Log.info("Wrist right: \(isWatchHandInverted), crown left: \(isCrownInverted)")
         
         if motion!.isDeviceMotionAvailable {
             
             Log.trace("Starting motion updates...")
             timeStamp = 0.0
+            firstSensorTimestamp = nil
             motion!.startDeviceMotionUpdates(to: .main) { (deviceMotion, error) in
                 self.performDatapointActions(deviceMotion, error)
             }
